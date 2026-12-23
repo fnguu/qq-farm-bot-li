@@ -242,6 +242,25 @@ NPM_REGISTRY=https://registry.npmmirror.com/
 
 如需显式指定基础镜像或 pnpm 版本，也可以配置 `NODE_IMAGE` 和 `PNPM_VERSION`。修改构建参数或排查旧缓存问题时请执行 `docker compose build --pull --no-cache`，确保重新拉取基础镜像并安装依赖。
 
+### 本 fork 的镜像构建差异（fnguu/qq-farm-bot-li）
+
+上游 `muyuewang/qq-farm-bot-li` 有两处会导致“从仓库构建镜像”失败的问题，本 fork 已修正，两个镜像都可以只靠本仓库构建：
+
+1. `core/Dockerfile` 删除了首行 `# syntax=docker/dockerfile:1.7`：BuildKit 内置前端即可支持文件里的 `RUN --mount=type=cache`，避免再去 Docker Hub 拉 `docker/dockerfile:1.7` 前端镜像（镜像源失效/网络受限时会超时）。
+2. `napcat/Dockerfile` 不再 `FROM mlikiowa/napcat-docker:v4.18.19`（该 Docker Hub 仓库已于 2026-11-16 下架），改为从 `ubuntu:22.04` 自行构建：
+   - 安装 Xvfb/GTK/ffmpeg/gosu 等运行依赖；
+   - 安装钉死版本的 Linux QQ（默认 `3.2.36-55723` amd64，`LINUXQQ_URL` 可覆盖）；
+   - 下载归档仓库 `XingYunStar/NapCatQQ` 的 `NapCat.Shell.zip`（默认 `v4.18.42`，带 sha256 校验，`NAPCAT_VERSION` / `NAPCAT_SHELL_SHA256` 可覆盖）；
+   - `entrypoint.sh` 与 `templates/` 放在 `napcat/assets/`（从官方 v4.18.19 镜像原样提取），随仓库分发；
+   - 再叠加 `qq-miniapp-openauth` 取码插件与自定义入口。
+3. `docker-compose.yml` 的主服务 healthcheck 由 `localhost` 改为 `127.0.0.1`（alpine 里 localhost 优先解析成 `::1`，服务只监听 IPv4，上游写法会一直 `health: starting`）。
+
+注意：
+- 腾讯 CDN 会清理旧版安装包，若 `LINUXQQ_URL` 404/403，请从 <https://im.qq.com/linuxqq/index.shtml> 或 AUR `linuxqq` 的 PKGBUILD 取最新地址，通过 `.env` 的 `LINUXQQ_URL` 覆盖后重建 napcat 镜像。
+- ARM64 机器需把 `LINUXQQ_URL` 换成 `_arm64.deb`。
+- 升级 `NAPCAT_VERSION` 时要同步更新 `NAPCAT_SHELL_SHA256`。
+- 容器必须以 root 启动（`entrypoint.sh` 需要 mount/usermod/chown，再 `gosu` 降权跑 QQ），不要加 `user:` 或 `cap_drop: [ALL]`。
+
 ### 面板内更新（可选）
 
 `tools/updater` 提供宿主机侧更新器：定时检查上游新提交并推送 Bark 通知，在面板侧栏显示「新版本」徽标，支持在更新弹窗里一键构建、重启、健康检查与失败回滚。安装与配置见 [docs/updater.md](docs/updater.md)。未安装时面板只提示「尚未检测到宿主机更新器」，其余功能不受影响。
