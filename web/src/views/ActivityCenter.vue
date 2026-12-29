@@ -23,6 +23,7 @@ import QixiActivityPage from './activity-center/QixiActivityPage.vue'
 import StellarActivityPage from './activity-center/StellarActivityPage.vue'
 import WeatherActivityPage from './activity-center/WeatherActivityPage.vue'
 import YishuHuanfuActivityPage from './activity-center/YishuHuanfuActivityPage.vue'
+import WinterWishPage from './activity-center/WinterWishPage.vue'
 
 const props = withDefaults(defineProps<{ space?: 'farm' | 'ranch' }>(), { space: 'farm' })
 const router = useRouter()
@@ -49,12 +50,15 @@ async function openActivity(activity: ActivityDirectoryItemDto) {
   const gameplay = resolveActivityGameplay(activity)
   if (!gameplay)
     return
+  // 牧场活动目录只读展示自身场景活动；玩法详情页均绑定农场场景（game_scene_id=1），不得串台。
+  if (props.space === 'ranch')
+    return
   if (gameplay.module.key === 'stellar')
     stellarEntryTab.value = gameplay.entryTab as ActivityTab
 
   selectedActivity.value = gameplay.module.key
   selectedInstanceId.value = activity.instanceId || activity.activityIds.find(id => ['2026092501', '2026110104'].includes(id)) || ''
-  if (['pet', 'wish', 'happy', 'milk', 'muge', 'chuanshu'].includes(gameplay.module.key))
+  if (['pet', 'wish', 'happy', 'milk', 'muge', 'chuanshu', 'winterwish'].includes(gameplay.module.key))
     return
   const detailsLoaded = await activityStore.loadDetails(accountId(), gameplay.module.key)
   if (gameplay.module.key === 'qixi' && currentAccountId.value) {
@@ -160,6 +164,10 @@ onUnmounted(() => {
   />
   <ChuanShuActivityPage
     v-else-if="selectedActivity === 'chuanshu'"
+    @back="goBack"
+  />
+  <WinterWishPage
+    v-else-if="selectedActivity === 'winterwish'"
     @back="goBack"
   />
   <WeatherActivityPage

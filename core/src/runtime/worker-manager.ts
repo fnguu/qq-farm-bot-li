@@ -28,6 +28,9 @@ const API_CALL_TIMEOUTS_MS: Record<string, number> = {
     scanWeatherFriends: 60000,
     getWeatherFriends: 30000,
     clearRanchIllustratedNew: 40000,
+    // 锁定/解锁是面板写操作，需要排在自动化任务之后执行（内部还会先拉一次背包再发 LockItems/UnlockItems），
+    // 与 useItem 同类：后台巡查占用互斥队列时默认超时会直接以 API Timeout 失败，前端只看到「锁定失败」。
+    setItemsLocked: 40000,
 };
 
 interface WorkerManagerOptions {
@@ -195,6 +198,11 @@ function createWorkerManager(options: WorkerManagerOptions) {
             autoDeleteTriggered: false,
             terminalHandled: false,
             wsError: null,
+            startedAt: Date.now(),
+            // 会话代号：每次启动 Worker 换一个新值，随 start 消息下发给 Worker。
+            // 收获关联用它区分「这一代会话」和「上一代会话」——
+            // 账号重启后，上一代排队的联动消息必须立刻作废。
+            sessionEpoch: require('node:crypto').randomUUID(),
         };
         // 进程已拉起、还没连上游戏：面板显示「登录中」。这一步同时把上一轮残留的
         // offline / stopped 冲掉——掉线重登成功后必须靠确凿的启动事件回写，
@@ -204,6 +212,7 @@ function createWorkerManager(options: WorkerManagerOptions) {
         const initialConfigSnapshot = buildConfigSnapshotForAccount(account.id);
         child.send({
             type: 'start',
+            sessionEpoch: workers[account.id].sessionEpoch,
             config: {
                 code: sessionId ? undefined : account.code,
                 accountId: String(account.id), accountKey: accountSessionKey(account), sessionId,
@@ -381,6 +390,26 @@ function createWorkerManager(options: WorkerManagerOptions) {
                 : {};
             const accountUpdate: any = { id: accountId };
             let profileChanged = false;
+
+            // 游戏 GID 与会话代号：收获关联（账号联动）要靠它们确认
+            // 「这条联动消息确实来自当前这一代会话的本人」。
+            // 两者都只在 Worker 真正连上游戏服后才拿到 liveGid，此时才写盘。
+            const liveGid = String((profile && profile.gid) || '').trim();
+            if (liveGid) {
+                const knownGid = String(worker.gameGid || '').trim();
+                if (knownGid !== liveGid) {
+                    worker.gameGid = liveGid;
+                    accountUpdate.gid = liveGid;
+                    profileChanged = true;
+                }
+                const sessionEpoch = String(worker.sessionEpoch || '');
+                const knownGeneration = String(worker.sessionGeneration || '');
+                if (sessionEpoch && knownGeneration !== sessionEpoch) {
+                    worker.sessionGeneration = sessionEpoch;
+                    accountUpdate.sessionGeneration = sessionEpoch;
+                    profileChanged = true;
+                }
+            }
 
             if (profile.name) {
                 const newNick = String(profile.name).trim();
@@ -605,6 +634,15 @@ function createWorkerManager(options: WorkerManagerOptions) {
                 if (worker_process && worker_process.process) {
                     worker_process.process.send({ type: 'config_sync', config: buildConfigSnapshotForAccount(accountId) });
                 }
+            }
+        } else if (msg.type === 'linked_harvest_ready' || msg.type === 'linked_harvest_actor') {
+            try {
+                require('../services/linked-harvest').relayLinkedHarvest(String(accountId), msg, workers,
+                    (reason: string) => log('错误', `收获关联消息未转发（${msg?.type}）：${reason}`, {
+                        accountId: String(accountId), accountName: worker.name,
+                    }));
+            } catch (error: any) {
+                log('错误', `收获关联消息转发失败：${error?.message || error}`, { accountId: String(accountId), accountName: worker.name });
             }
         } else if (msg.type === 'known_friend_gids_sync') {
             const { setKnownFriendGids } = require('../models/store');

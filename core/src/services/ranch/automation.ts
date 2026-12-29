@@ -5,11 +5,11 @@ import { getRanchFriendList, refreshRanchFriendStatus } from './friend-roster';
 import { postToMaster } from '../friend/gid-manager';
 export {};
 
-const { RANCH_SWITCH_KEYS, RANCH_MARKET_SWITCH_KEYS, RANCH_MARKET_SWITCH_BY_CURRENCY, RANCH_NEAR_HARVEST_MS, isRanchMarketEnabled } = require('../../config/ranch-automation');
+const { RANCH_SWITCH_KEYS, RANCH_MARKET_SWITCH_KEYS, RANCH_MARKET_SWITCH_BY_CURRENCY, RANCH_MARKET_DISCOUNT_PINECONE_KEY, RANCH_MARKET_ALL_KEYS, RANCH_NEAR_HARVEST_MS, isRanchMarketEnabled } = require('../../config/ranch-automation');
 const { getAutomation, getRanchFriendBlacklist } = require('../../models/store');
 const { inScene, isUnlocked } = require('./transport');
-const { loadRaw, isPendingShed, shedAwaitingActivation, snapshot, inventory, catalog, market, readMarketRotation, balance } = require('./state');
-const { cubMap, quantity } = require('./model');
+const { loadRaw, loadBag, isPendingShed, shedAwaitingActivation, snapshot, inventory, catalog, market, readMarketRotation, balance } = require('./state');
+const { cubMap, quantity, canMap } = require('./model');
 const { prepareAction, operate } = require('./actions');
 const { getServerTimeSec, log, randomDelay } = require('../../utils/utils');
 const { getShopGoodsById } = require('../../config/gameConfig');
@@ -33,6 +33,13 @@ let ownRecheckUsed = false;
 const completedPhases = new Set<string>();
 const completedSteps = new Set<string>();
 const pendingBookKinds = new Set<'normal' | 'giant'>();
+/** 罐头桶满记忆：bucketId(7003 普通 / 7004 有机) -> 记满时桶内剩余秒数。
+ *  桶被喂养消耗、剩余秒数下降后自动解除；未下降前跳过该桶的所有罐头，避免每轮空打 1003002。 */
+const canBucketFullAt = new Map<number, bigint>();
+function canBucketId(itemId: number): number {
+    const config = canMap.get(Number(itemId));
+    return config?.feed_type === '有机罐头' ? 7004 : 7003;
+}
 const BOOK_CHECK_INTERVAL_MS = 5 * 60_000;
 let nextBookCheckAt = 0;
 let shedCheckPending = true;
@@ -40,15 +47,25 @@ let shedNotifyRevision = 0;
 const PATROL_SLICE_MS = 5000;
 const SCENE_REENTRY_MS = 20_000;
 const FRIEND_STATUS_FRESH_MS = 10_000;
+/** 闪耀礼包（牧场背包道具，开箱得闪耀幼崽/动物）。 */
+const SHINY_GIFT_PACK_ID = 300001;
 const FRIEND_ENTRY_RETRY_MS = 30 * 60_000;
 const MARKET_EXCHANGES = [
     { currencyId: 7002, rewardPriority: [80012, 80011], minBalance: 3n },
     { currencyId: 1008, rewardPriority: [80013, 80012, 80011], minBalance: 1n },
-].map(exchange => ({ ...exchange, key: RANCH_MARKET_SWITCH_BY_CURRENCY[exchange.currencyId] }));
+].map(exchange => ({ ...exchange, key: RANCH_MARKET_SWITCH_BY_CURRENCY[exchange.currencyId], discountedOnly: false }));
+/**
+ * 松果换化肥里「只买折扣」的有奖目标：农场精选货架的 1 / 4 / 8 小时有机化肥（80011 / 80012 / 80013）。
+ * 只兑松果（1008）计价、且后端 market() 判定折扣生效（折后价严格低于原价、在有效期内）的商品。
+ * 便便特惠、金券好物不在目标里；没有折扣的商品在这条开关下永远不买。
+ */
+const DISCOUNT_PINECONE_EXCHANGE = { key: RANCH_MARKET_DISCOUNT_PINECONE_KEY, currencyId: 1008, rewardPriority: [80013, 80012, 80011], minBalance: 1n, discountedOnly: true as const };
 type MarketRotation = { periodDay: string; roundIndex: number; startsAt: number; endsAt: number; present: boolean };
 let marketCheckPending = true;
 let marketRunId = 0;
 let lastMarketRotation: MarketRotation | null = null;
+/** 最近一次确认过集市（含折扣）状态的时间戳（毫秒）。仅折扣松果开关开启时用于安排下一次重查。 */
+let marketDiscountCheckedAt = 0;
 const lastMarketBalances = new Map<number, bigint>();
 
 function resetCycle(keepFriendProgress = false): void {
@@ -143,15 +160,20 @@ function getRoutineState(): any {
     const work = auto.ranch_stroke && !strokeReset || auto.ranch_friend_mosquito && !mosquitoReset
         || RANCH_SWITCH_KEYS.some((key: string) => ![
             'ranch_task', 'ranch_illustrated', 'ranch_share', 'ranch_daily_benefit', 'ranch_activate_shed', 'ranch_grass_buy',
-            'ranch_market_organic', ...RANCH_MARKET_SWITCH_KEYS, 'ranch_stroke', 'ranch_friend_mosquito',
+            'ranch_market_organic', ...RANCH_MARKET_ALL_KEYS, 'ranch_stroke', 'ranch_friend_mosquito',
         ].includes(key) && auto[key]);
     const routineDue = work || auto.ranch_activate_shed && shedCheckPending || auto.ranch_illustrated && (pendingBookKinds.size > 0 || Date.now() >= nextBookCheckAt)
         || auto.ranch_task && due(daily.getTaskRoutineState()) || auto.ranch_share && due(daily.getShareRoutineState())
         || auto.ranch_daily_benefit && due(daily.getBenefitRoutineState());
-    const pending = routineDue || isRanchMarketEnabled(auto) && marketCheckPending;
+    // 折扣松果开关：普通 ownWork 不含它，所以单独给出「到期重查」的排期。
+    const discountMarketDue = isRanchMarketEnabled(auto) && auto[RANCH_MARKET_DISCOUNT_PINECONE_KEY] === true
+        && Date.now() - marketDiscountCheckedAt >= Math.max(1, Number(auto.ranch_check_minutes) || 5) * 60_000;
+    const pending = routineDue || isRanchMarketEnabled(auto) && (marketCheckPending || discountMarketDue);
     return {
         doneToday: !pending,
-        nextCheckAt: pending ? nextCheckAt : Math.min(strokeReset || Infinity, mosquitoReset || Infinity, auto.ranch_illustrated ? nextBookCheckAt : Infinity),
+        nextCheckAt: pending ? nextCheckAt : Math.min(strokeReset || Infinity, mosquitoReset || Infinity, auto.ranch_illustrated ? nextBookCheckAt : Infinity,
+            isRanchMarketEnabled(auto) && auto[RANCH_MARKET_DISCOUNT_PINECONE_KEY] === true
+                ? marketDiscountCheckedAt + Math.max(1, Number(auto.ranch_check_minutes) || 5) * 60_000 : Infinity),
     };
 }
 
@@ -293,6 +315,13 @@ async function run(options: { farmDeadline?: () => number; canContinue?: () => b
                     const canBucketFull = action === 'useCan' && error.code === 1003002
                         && /罐头容器已(?:达到上限|满)/.test(error.errorMessage ?? error.message);
                     if (canBucketFull || ['INSUFFICIENT_BALANCE', 'RESERVE_PROTECTED', 'PENDING_CONFIRMATION', 'RANCH_OFFER_CHANGED', 'RANCH_EXCHANGE_UNAVAILABLE', 'GOODS_UNAVAILABLE', 'RANCH_STATE_CHANGED', 'RANCH_DECOR_FULL', 'RANCH_DECOR_NOT_FOUND', 'RANCH_DECOR_NO_GIFT', 'RANCH_LAB_LOCKED', 'RANCH_LAB_EXHAUSTED'].includes(error.code)) {
+                        if (canBucketFull) {
+                            const itemId = Number(input.itemId);
+                            if (canMap.has(itemId)) {
+                                const bucketId = canBucketId(itemId);
+                                canBucketFullAt.set(bucketId, available(bucketId));
+                            }
+                        }
                         if (action === 'claimIllustrated' && error.code === 'RANCH_OFFER_CHANGED') pendingBookKinds.add(input.kind);
                         completedSteps.add(step);
                         markStep(action);
@@ -317,7 +346,10 @@ async function run(options: { farmDeadline?: () => number; canContinue?: () => b
                     const stock = available(currencyId);
                     return enabled(key) && stock >= minBalance && stock > (lastMarketBalances.get(currencyId) ?? 0n);
                 });
-                if (!marketCheckPending && !stockReady && marketIsOpen(lastMarketRotation)) return;
+                // 折扣松果开关：到访通知会置 marketCheckPending；平常也按巡查间隔重看一次，
+                // 这样折扣开始/到期都能在下一轮被感知（到期后 discounted 变 false 自动停手）。
+                const discountMarketOn = enabled(RANCH_MARKET_DISCOUNT_PINECONE_KEY);
+                if (!marketCheckPending && !stockReady && !discountMarketOn && marketIsOpen(lastMarketRotation)) return;
                 checkpoint(true);
                 const runId = marketRunId;
                 const rawRotation = await readMarketRotation();
@@ -328,13 +360,18 @@ async function run(options: { farmDeadline?: () => number; canContinue?: () => b
                     current = await market(raw);
                 }
                 if (current && marketIsOpen(rotation) && current.opened && current.present && sameMarketRound(current, rotation)) {
-                    for (const { key, currencyId, rewardPriority } of MARKET_EXCHANGES) {
+                    // 普通两档（便便 / 松果原价也买）与「只买折扣松果」各走一遍；
+                    // 同一件商品若被两个开关同时选中，靠 act 的 completedSteps 去重，不会重复兑换。
+                    for (const { key, currencyId, rewardPriority, discountedOnly } of [...MARKET_EXCHANGES, DISCOUNT_PINECONE_EXCHANGE]) {
                         if (!enabled(key)) continue;
                         const goods = current.goods.filter((entry: any) => entry.available && Number(entry.price.id) === currencyId
-                            && BigInt(entry.price.count) > 0n && rewardPriority.includes(Number(entry.reward.id)));
+                            && BigInt(entry.price.count) > 0n && rewardPriority.includes(Number(entry.reward.id))
+                            && (!discountedOnly || entry.discounted === true));
                         goods.sort((a: any, b: any) => rewardPriority.indexOf(Number(a.reward.id)) - rewardPriority.indexOf(Number(b.reward.id)));
                         for (const good of goods) {
                             while (enabled(key) && good.remaining !== 0 && marketIsOpen(rotation)) {
+                                // 折扣可能在兑换过程中失效（到期）：每买一次都重新确认折扣仍生效。
+                                if (discountedOnly && good.discounted !== true) break;
                                 const stock = available(currencyId);
                                 const count = affordable(good, Math.min(good.remaining ?? 2147483647, 2147483647));
                                 if (count < 1) break;
@@ -351,6 +388,7 @@ async function run(options: { farmDeadline?: () => number; canContinue?: () => b
                 if (runId === marketRunId) {
                     lastMarketRotation = rotation;
                     marketCheckPending = false;
+                    marketDiscountCheckedAt = Date.now();
                 }
             });
 
@@ -411,6 +449,20 @@ async function run(options: { farmDeadline?: () => number; canContinue?: () => b
                 const panel = await decor.getRanchDecorPanel(raw);
                 for (const entry of panel.placed.filter((row: any) => row.pendingGifts > 0)) {
                     await act('ranch_decor_gift', 'claimDecorReward', { slot: entry.slot });
+                }
+            });
+
+            await phase('open-shiny-gift', async () => {
+                if (!enabled('ranch_open_shiny_gift')) return;
+                // 闪耀礼包在牧场背包（scene 2），不能读农场背包；逐堆走既有 useItem 链路开箱。
+                const bag = await loadBag();
+                const gifts = (bag.physical_items || []).filter((row: any) =>
+                    Number(quantity(row.id)) === SHINY_GIFT_PACK_ID && !row.is_locked && Number(quantity(row.count)) > 0);
+                for (const gift of gifts) {
+                    await act('ranch_open_shiny_gift', 'useItem', {
+                        uid: quantity(gift.uid),
+                        count: Number(quantity(gift.count)),
+                    });
                 }
             });
 
@@ -509,8 +561,16 @@ async function run(options: { farmDeadline?: () => number; canContinue?: () => b
             await phase('cans', async () => {
                 if (enabled('ranch_fill_cans')) {
                     for (const item of inventory(raw).filter((item: any) => item.can && !item.locked)) {
+                        const bucketId = canBucketId(Number(item.id));
+                        const bucketRemaining = available(bucketId);
+                        const fullAt = canBucketFullAt.get(bucketId);
+                        // 桶满记忆：记满后若剩余秒数还没被喂养消耗下来，跳过该桶；已下降则解除记忆允许重试。
+                        if (fullAt !== undefined) {
+                            if (bucketRemaining >= fullAt) continue;
+                            canBucketFullAt.delete(bucketId);
+                        }
                         const count = Number(BigInt(item.count) < available(item.id) ? BigInt(item.count) : available(item.id));
-                        if (count > 0) await act('ranch_fill_cans', 'useCan', { uid: item.uid, count });
+                        if (count > 0) await act('ranch_fill_cans', 'useCan', { uid: item.uid, count, itemId: item.id });
                     }
                 }
             });
@@ -651,13 +711,15 @@ async function run(options: { farmDeadline?: () => number; canContinue?: () => b
 }
 
 module.exports = {
-    run, getRoutineState, selectAnimal, requestMarketCheck, noteMarketVisit, noteBookReward, noteRanchFacilities,
+    run, getRoutineState, selectAnimal, requestMarketCheck, noteMarketVisit, noteBookReward, noteRanchFacilities, canBucketId,
     resetSchedule: () => {
         requestMarketCheck();
         nextCheckAt = 0;
         lastMarketRotation = null;
         lastMarketBalances.clear();
+        marketDiscountCheckedAt = 0;
         friendRetryAt.clear();
+        canBucketFullAt.clear();
         shedCheckPending = true;
         nextBookCheckAt = 0;
         shedNotifyRevision++;

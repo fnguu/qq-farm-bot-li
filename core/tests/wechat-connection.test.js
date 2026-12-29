@@ -14,8 +14,8 @@ test('QQ and WeChat versions can be configured independently', () => {
     try {
         CONFIG.clientVersion = '';
         CONFIG.wxClientVersion = '';
-        assert.equal(DEFAULT_CLIENT_VERSION, '1.18.2.25_20261218');
-        assert.equal(DEFAULT_WX_CLIENT_VERSION, '1.18.2.25_20261218');
+        assert.equal(DEFAULT_CLIENT_VERSION, '1.19.0.8_20261228');
+        assert.equal(DEFAULT_WX_CLIENT_VERSION, '1.19.0.8_20261228');
         for (const platform of ['qq']) {
             CONFIG.platform = platform;
             assert.equal(getClientVersion(), DEFAULT_CLIENT_VERSION);
@@ -329,3 +329,4 @@ test('kickout and close snapshots preserve diagnostics before cleanup', async ()
     assert.ok(closed.diagnostics.connectionAgeMs >= 1000);
     assert.equal(destroyed, true);
 });
+
