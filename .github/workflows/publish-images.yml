@@ -139,13 +139,6 @@ jobs:
           cache-from: type=gha,scope=qq-farm-app
           cache-to: type=gha,mode=max,scope=qq-farm-app
 
-      - name: Allow anonymous pull of app image
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh api --method PATCH "/user/packages/container/qq-farm-bot-muyue" -f visibility=public --silent \
-            || echo "::warning::Could not change GHCR package visibility automatically; set it to public in package settings."
-
   build-napcat:
     name: Build qq-farm-napcat image
     needs: sync
@@ -183,10 +176,3 @@ jobs:
             org.opencontainers.image.revision=${{ needs.sync.outputs.after }}
           cache-from: type=gha,scope=qq-farm-napcat
           cache-to: type=gha,mode=max,scope=qq-farm-napcat
-
-      - name: Allow anonymous pull of NapCat image
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh api --method PATCH "/user/packages/container/qq-farm-napcat" -f visibility=public --silent \
-            || echo "::warning::Could not change GHCR package visibility automatically; set it to public in package settings."
